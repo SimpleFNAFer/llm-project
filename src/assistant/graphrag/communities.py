@@ -1,5 +1,7 @@
 """Сообщества графа и их сводки. Требование FR-3."""
 
+from collections import Counter
+
 import networkx as nx
 
 from assistant.infra.llm import LLMClient
@@ -16,35 +18,72 @@ def detect_communities(graph: nx.DiGraph) -> list[Community]:
     return [Community(community_id=i, nodes=sorted(nodes)) for i, nodes in enumerate(groups)]
 
 
+def community_edges(community: Community, graph: nx.DiGraph) -> list[tuple[str, str, dict]]:
+    """Связи для сводки, включая отказы и линейки моделей сообщества."""
+    nodes = set(community.nodes)
+    return [
+        (source, target, attrs)
+        for source, target, attrs in graph.out_edges(community.nodes, data=True)
+        if target in nodes or attrs["type"] in {"BELONGS_TO", "FAILED"}
+    ]
+
+
+def failure_breakdown(evidence: list[tuple[str, str, dict]]) -> str:
+    """Суммарные веса связей FAILED по моделям, линейкам и узлам."""
+    failures_by_model: Counter[str] = Counter()
+    failures_by_line: dict[str, Counter[str]] = {}
+    model_lines = {source: target for source, target, attrs in evidence if attrs["type"] == "BELONGS_TO"}
+
+    for source, target, attrs in evidence:
+        if attrs["type"] != "FAILED":
+            continue
+        model = source.split(":", 1)[-1]
+        if source in model_lines:
+            line = model_lines[source].split(":", 1)[-1]
+            component = target.split(":", 1)[-1]
+            failures_by_line.setdefault(line, Counter())[component] += attrs["weight"]
+            model = f"{line}/{model}"
+        failures_by_model[model] += attrs["weight"]
+
+    if not failures_by_model:
+        return ""
+    by_line = {line: dict(counts) for line, counts in failures_by_line.items()}
+    return f"Отказы по моделям: {dict(failures_by_model)}. Отказы по линейкам и узлам: {by_line}."
+
+
 def summarize_community(community: Community, graph: nx.DiGraph, llm: LLMClient) -> str:
     """Сводка сообщества не длиннее 150 слов: какие сущности входят, как связаны, что встречается чаще.
 
     Все числа считает код по весам рёбер и передаёт модели готовыми. Модель их только формулирует.
     """
-    # TODO: собрать факты и подсчёты сообщества, попросить модель написать сводку
     edges = []
+    relation_counts: dict[str, int] = {}
+    failure_counts: dict[str, int] = {}
+    evidence = community_edges(community, graph)
 
-    for i in range(len(community.nodes)-1):
-        for j in range(i+1, len(community.nodes)):
-            ni = community.nodes[i]
-            nj = community.nodes[j]
-            if graph.has_edge(ni, nj) and graph.edges[ni, nj] not in edges:
-                edges.append(graph.edges[ni, nj])
-            elif graph.has_edge(nj, ni) and graph.edges[nj, ni] not in edges:
-                edges.append(graph.edges[nj, ni])
-    
+    for source, target, attrs in evidence:
+        kind, weight = attrs["type"], attrs["weight"]
+        edges.append(f"{source} -{kind}-> {target} (вес {weight})")
+        relation_counts[kind] = relation_counts.get(kind, 0) + weight
+        if kind == "FAILED":
+            failure_counts[target] = failure_counts.get(target, 0) + weight
+
+    stats = failure_breakdown(evidence)
     prompt = f"""
         Сформулируй описание сообщества графа не длиннее 150 слов.
         В описании отрази, какие сущности входят, как связаны, что встречается чаще.
 
         Данные о сообществе:
-        {community}
+        {community.nodes}
 
         Связи сущностей в сообществе:
         {edges}
+
+        Суммарные веса по типам связей: {relation_counts}
+        Частота отказов по компонентам: {failure_counts}
+        {stats}
     """
     messages = [{"role": "user", "content": prompt}]
 
-    return llm.chat(messages).content[:150]
-
-
+    summary = llm.chat(messages).content
+    return " ".join(f"{stats} {summary}".split()[:150])
